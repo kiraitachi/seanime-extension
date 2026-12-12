@@ -100,6 +100,10 @@ function findMediaUrls(raw: string): string[] {
     for (const m of text.matchAll(/https?:\/\/[^\s"'<>\\)\]]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)\]]*)?/gi)) {
         found.add(m[0]);
     }
+    // hentaiplayer.com style: videoReady="https://cdn.../x.mp4"
+    for (const m of text.matchAll(/(?:videoReady|fileUrl|videoUrl|video_url)\s*=\s*["'](https?:\/\/[^"']+)["']/gi)) {
+        found.add(m[1]);
+    }
     // extensionless sources: file:"https://...", "src":"https://..."
     for (const m of text.matchAll(/(?:file|source|src|video_url|hls)["']?\s*[:=]\s*["'](https?:\/\/[^"']+)["']/gi)) {
         if (!NON_MEDIA_EXT.test(m[1]) && !IGNORED_HOSTS.test(m[1])) found.add(m[1]);
@@ -112,7 +116,7 @@ function findEmbedUrls(html: string, pageUrl: string): string[] {
     const found: string[] = [];
     const push = (u: string) => {
         u = unescapeJs(u || "").trim();
-        if (!u || u.startsWith("about:") || u.startsWith("javascript:") || u.startsWith("data:")) return;
+        if (!u || u.startsWith("about:") || u.startsWith("javascript:") || u.startsWith("data:") || /[+{}$]/.test(u)) return;
         const full = absUrl(u, pageUrl);
         if (IGNORED_HOSTS.test(full) || NON_MEDIA_EXT.test(full)) return;
         if (!found.includes(full)) found.push(full);
@@ -138,6 +142,10 @@ function findEmbedUrls(html: string, pageUrl: string): string[] {
             }
         } catch (e) { }
     }
+
+    // known player host: catch its URLs wherever they appear (inline JS, JSON, escaped strings)
+    const flat = unescapeJs(html);
+    for (const m of flat.matchAll(/https?:\/\/(?:www\.)?hentaiplayer\.com\/[^"'\s<>\\)]+/gi)) push(m[0]);
 
     // plain data-* attributes holding URLs and JS arrays like videos[0] = "https://..."
     for (const m of html.matchAll(/data-(?:src|video|url|player|embed|iframe|link)[\w-]*=["'](https?:\/\/[^"']+)["']/gi)) push(m[1]);
@@ -388,11 +396,11 @@ class Provider {
         });
 
         const referer = media.length ? media[0].referer : pageUrl;
-        log(`returning ${videoSources.length} sources`);
+        log(`returning ${videoSources.length} sources`, JSON.stringify(videoSources.map(v => v.url)));
         return {
             server: "Hentaila",
             headers: {
-                "Referer": referer,
+                "Referer": originOf(referer) + "/",
                 "Origin": originOf(referer),
                 "User-Agent": UA,
             },
