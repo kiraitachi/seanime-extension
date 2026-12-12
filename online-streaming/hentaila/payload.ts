@@ -50,6 +50,11 @@ function b64decode(s: string): string {
     return atob(t);
 }
 
+// Comparison key: lowercase, accents and all non-alphanumerics removed ("Drop Out" == "Dropout").
+function normTitle(x: string): string {
+    return (x || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+}
+
 function slugToTitle(slug: string): string {
     return slug.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -158,6 +163,11 @@ function findEmbedUrls(html: string, pageUrl: string): string[] {
 let lastFetchBlocked = false;
 // Set once ChromeDP failed because Chrome isn't installed on the Seanime host.
 let chromeMissing = false;
+// After a block/challenge on the site, stop sending requests for a while (hammering extends Cloudflare challenges).
+let blockedUntil = 0;
+const BLOCK_COOLDOWN_MS = 5 * 60 * 1000;
+// Search cache: successes 30 min, empty results 2 min (Seanime calls search repeatedly).
+const searchCache = new Map<string, { until: number; results: SearchResult[] }>();
 
 function browserHeaders(ua: string, referer?: string): Record<string, string> {
     const h: Record<string, string> = {
@@ -179,36 +189,35 @@ function browserHeaders(ua: string, referer?: string): Record<string, string> {
     return h;
 }
 
-const UA_LIST = [
-    UA,
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
-];
-
 async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<string> {
     lastFetchBlocked = false;
+    const onSite = url.startsWith(BASE_URL);
+    if (onSite && Date.now() < blockedUntil) {
+        lastFetchBlocked = true;
+        log(`cooling down after a block (${Math.ceil((blockedUntil - Date.now()) / 1000)}s left), not requesting ${url}`);
+        return "";
+    }
+
     let html = "";
     let blockedStatus = 0;
 
-    for (const ua of UA_LIST) {
-        try {
-            const res = await fetch(url, { headers: browserHeaders(ua, referer) });
-            if (res.ok) {
-                html = await res.text();
-                if (!isChallenge(html)) return html;
-                break; // challenge page: other UAs won't help
-            }
+    // exactly one plain request: retrying with other user agents only multiplies hits on the site
+    try {
+        const res = await fetch(url, { headers: browserHeaders(UA, referer) });
+        if (res.ok) {
+            html = await res.text();
+            if (!isChallenge(html)) return html;
+        } else {
             blockedStatus = res.status;
-            log(`fetch ${url} -> HTTP ${res.status} (UA ${ua.slice(0, 40)}...)`);
-            if (res.status !== 403 && res.status !== 503) break;
-        } catch (e) {
-            log(`fetch ${url} threw:`, String(e));
-            break;
+            log(`fetch ${url} -> HTTP ${res.status}`);
         }
+    } catch (e) {
+        log(`fetch ${url} threw:`, String(e));
     }
 
     if (chromeMissing) {
         lastFetchBlocked = true;
+        if (onSite) blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
         return html;
     }
 
@@ -229,12 +238,15 @@ async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<st
         log("ChromeDP failed:", msg);
         if (/executable file not found|failed to start browser/i.test(msg)) {
             chromeMissing = true;
-            log(`>>> The site blocks plain requests (HTTP ${blockedStatus || "?"}) and Chrome is not installed on the Seanime host. Install chromium (see instructions) or fix the server's access to hentaila.io.`);
+            log(`>>> The site blocks plain requests (HTTP ${blockedStatus || "?"}) and Chrome is not installed on the Seanime host.`);
         }
     } finally {
         if (browser) await browser.close();
     }
-    if (!html || isChallenge(html)) lastFetchBlocked = true;
+    if (!html || isChallenge(html)) {
+        lastFetchBlocked = true;
+        if (onSite) blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+    }
     return html || "";
 }
 
@@ -256,70 +268,110 @@ class Provider {
         return variants;
     }
 
+    // Search results can be series cards (/serie/<slug>/) and/or episode cards
+    // (/ver/<slug>-episodio-N/, titled "Drop Out: Episodio 1"). Both map to a series slug.
     private async parseSeriesLinks(html: string): Promise<SearchResult[]> {
         const $ = await LoadDoc(html);
-        const results: SearchResult[] = [];
-        const seen = new Set<string>();
+        const bySlug = new Map<string, SearchResult>();
 
         $("a[href*='/serie/']").each((_, el) => {
             const href = el.attr("href") || "";
             const m = href.match(/\/serie\/([^\/?#]+)\/?/);
-            if (!m || seen.has(m[1])) return;
+            if (!m || bySlug.has(m[1])) return;
             const slug = m[1];
-            seen.add(slug);
             const raw = el.attr("title") || el.text() || el.find("img").attr("alt") || "";
-            results.push({ id: slug, title: cleanAnchorTitle(raw, slug), url: absUrl(href), subOrDub: "sub" });
+            bySlug.set(slug, { id: slug, title: cleanAnchorTitle(raw, slug), url: absUrl(href), subOrDub: "sub" });
         });
 
-        // result pages that only link episodes (/ver/<slug>-episodio-N/): derive the series slug
-        if (results.length === 0) {
-            $("a[href*='/ver/']").each((_, el) => {
-                const href = el.attr("href") || "";
-                const m = href.match(/\/ver\/(.+?)-episodio-\d+\/?/);
-                if (!m || seen.has(m[1])) return;
-                seen.add(m[1]);
-                results.push({ id: m[1], title: slugToTitle(m[1]), url: `${BASE_URL}/serie/${m[1]}/`, subOrDub: "sub" });
-            });
-        }
-        return results;
+        $("a[href*='/ver/']").each((_, el) => {
+            const href = el.attr("href") || "";
+            const m = href.match(/\/ver\/(.+?)-episodio-\d+\/?/i);
+            if (!m || bySlug.has(m[1])) return;
+            const slug = m[1];
+            const raw = (el.attr("title") || el.text() || el.find("img").attr("alt") || "")
+                .replace(/\s+/g, " ")
+                .replace(/\s*[:\-–]?\s*Episodio\s*\d+.*$/i, "")
+                .trim();
+            bySlug.set(slug, { id: slug, title: cleanAnchorTitle(raw, slug), url: `${BASE_URL}/serie/${slug}/`, subOrDub: "sub" });
+        });
+
+        return Array.from(bySlug.values());
+    }
+
+    private searchUrl(q: string): string {
+        // the site's own format: /search/?q=drop%20out:%20episodio%201 (colon left readable)
+        return `${BASE_URL}/search/?q=${encodeURIComponent(q).replace(/%3A/gi, ":")}`;
     }
 
     async search(opts: SearchOptions): Promise<SearchResult[]> {
-        for (const q of this.queryVariants(opts.query)) {
-            const enc = encodeURIComponent(q);
-            for (const url of [`${BASE_URL}/search/?s=${enc}`, `${BASE_URL}/?s=${enc}`, `${BASE_URL}/search/?q=${enc}`]) {
-                log("search:", url);
-                const html = await getHtml(url, undefined, 8000);
-                if (!html && lastFetchBlocked) {
-                    log("search aborted: site is blocking requests (no point retrying other URLs)");
-                    return [];
+        const media: any = (opts as any).media || {};
+        const spaces = (t: string) => (t.match(/\s/g) || []).length;
+
+        // Candidate titles. Variants that only differ by spacing/punctuation collapse into one,
+        // keeping the spaced spelling ("Drop Out" beats "Dropout"): the site titles its entries with spaces.
+        const raw: string[] = [opts.query, media.englishTitle, media.romajiTitle, ...(media.synonyms || [])]
+            .filter((t: any) => typeof t === "string" && t.trim().length > 1)
+            .map((t: string) => t.replace(/\s+/g, " ").trim());
+        const groups = new Map<string, string>();
+        for (const t of raw) {
+            const k = normTitle(t);
+            if (!k) continue;
+            const cur = groups.get(k);
+            if (!cur || spaces(t) > spaces(cur)) groups.set(k, t);
+        }
+        const titles = Array.from(groups.values()).slice(0, 2);
+        log("candidate titles:", JSON.stringify(titles));
+        if (!titles.length) return [];
+
+        const cacheKey = titles.map(normTitle).join("|");
+        const cached = searchCache.get(cacheKey);
+        if (cached && cached.until > Date.now()) {
+            log("search: cache hit");
+            return cached.results;
+        }
+        const remember = (results: SearchResult[]) => {
+            searchCache.set(cacheKey, { until: Date.now() + (results.length ? 30 * 60 * 1000 : 2 * 60 * 1000), results });
+            return results;
+        };
+
+        const best = titles[0];
+        const wanted = titles.map(normTitle).filter(w => w.length > 2);
+        const isMatch = (r: SearchResult) => {
+            const nt = normTitle(r.title);
+            const ns = normTitle(r.id);
+            return wanted.some(w => nt.includes(w) || (nt.length >= 4 && w.includes(nt)) || ns.includes(w));
+        };
+
+        // "exact": the site's own format, /search/?q=drop%20out:%20episodio%201
+        // "prefix": first letters only, results matched locally with spacing ignored (handles "Dropout" vs "Drop Out")
+        const first = normTitle(best.split(/\s+/)[0]);
+        const prefix = first.length > 4 ? first.slice(0, 4) : first;
+        const plan: ("exact" | "prefix")[] = /\s/.test(best) ? ["exact", "prefix"] : ["prefix", "exact"];
+
+        for (const step of plan) {
+            const url = step === "exact"
+                ? this.searchUrl(`${best}: episodio 1`)
+                : `${BASE_URL}/search/?q=${encodeURIComponent(prefix)}&match=all&sort=title_az&page=1`;
+            log(`search (${step}):`, url);
+
+            const html = await getHtml(url, undefined, 8000);
+            if (!html) {
+                if (lastFetchBlocked) {
+                    log("search aborted: site is blocking requests");
+                    return []; // not cached: the block may clear
                 }
-                if (!html) continue;
-                const results = await this.parseSeriesLinks(html);
-                if (results.length) {
-                    log(`search found ${results.length} results for "${q}"`);
-                    return results;
-                }
+                continue;
             }
+
+            const results = await this.parseSeriesLinks(html);
+            const matched = results.filter(isMatch);
+            log(`${step}: ${results.length} series, ${matched.length} match: ${matched.map(r => r.title).join(", ")}`);
+            if (matched.length) return remember(matched);
+            // exact query form: the site's own relevance ranking is good enough when nothing matched locally
+            if (step === "exact" && results.length) return remember(results);
         }
 
-        // Fallback: the site's directory, filtered locally.
-        log("search: falling back to directory filter");
-        const html = await getHtml(`${BASE_URL}/directorio-hentai/`);
-        if (html) {
-            const all = await this.parseSeriesLinks(html);
-            // "Dropout" must match "Drop Out": compare with spaces/punctuation removed
-            const norm = (x: string) => x.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
-            const nq = norm(opts.query);
-            const words = opts.query.toLowerCase().split(/\s+/).filter(w => w.length > 2);
-            const filtered = all.filter(r => {
-                const nt = norm(r.title);
-                return (nq && (nt.includes(nq) || nq.includes(nt))) || words.some(w => r.title.toLowerCase().includes(w));
-            });
-            log(`directory fallback: ${filtered.length} matches`);
-            return filtered;
-        }
-        return [];
+        return remember([]);
     }
 
     async findEpisodes(id: string): Promise<EpisodeDetails[]> {
