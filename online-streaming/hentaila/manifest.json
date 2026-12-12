@@ -1,13 +1,13 @@
 {
-  "id": "hentaila-online-streaming",
-  "name": "ES | Hentaila (18+)",
-  "version": "1.0.5",
-  "manifestURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/hentaila/manifest.json",
+  "id": "eporner-online-streaming",
+  "name": "EN | Eporner (18+)",
+  "version": "1.0.0",
+  "manifestURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/eporner/manifest.json",
   "language": "typescript",
   "type": "onlinestream-provider",
-  "description": "Streams the Hentaila.io catalog (Spanish) inside Seanime: search, episode lists and video extraction.",
+  "description": "Streams Eporner videos in Seanime: search via the official API, one episode per video. Use manual match to search by keyword.",
   "author": "kiraitachi",
-  "website": "https://hentaila.io",
-  "lang": "es",
-  "payloadURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/hentaila/payload.ts"
+  "website": "https://www.eporner.com",
+  "lang": "en",
+  "payloadURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/eporner/payload.ts"
 }
