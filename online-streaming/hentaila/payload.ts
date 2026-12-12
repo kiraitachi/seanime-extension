@@ -154,20 +154,65 @@ function findEmbedUrls(html: string, pageUrl: string): string[] {
     return found;
 }
 
-async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<string> {
-    let html = "";
-    try {
-        const headers: Record<string, string> = { "User-Agent": UA, "Accept-Language": "es-ES,es;q=0.9,en;q=0.8" };
-        if (referer) headers["Referer"] = referer;
-        const res = await fetch(url, { headers });
-        if (res.ok) html = await res.text();
-        else log(`fetch ${url} -> HTTP ${res.status}`);
-    } catch (e) {
-        log(`fetch ${url} threw:`, String(e));
-    }
-    if (!isChallenge(html)) return html;
+// Set when the site answered 403/503 and no browser fallback could run (stops pointless retries).
+let lastFetchBlocked = false;
+// Set once ChromeDP failed because Chrome isn't installed on the Seanime host.
+let chromeMissing = false;
 
-    log(`Challenge/empty page for ${url}, falling back to ChromeDP`);
+function browserHeaders(ua: string, referer?: string): Record<string, string> {
+    const h: Record<string, string> = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": referer ? "cross-site" : "none",
+        "Sec-Fetch-User": "?1",
+    };
+    if (/Chrome\//.test(ua)) {
+        h["Sec-Ch-Ua"] = '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"';
+        h["Sec-Ch-Ua-Mobile"] = "?0";
+        h["Sec-Ch-Ua-Platform"] = /Windows/.test(ua) ? '"Windows"' : '"Linux"';
+    }
+    if (referer) h["Referer"] = referer;
+    return h;
+}
+
+const UA_LIST = [
+    UA,
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+];
+
+async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<string> {
+    lastFetchBlocked = false;
+    let html = "";
+    let blockedStatus = 0;
+
+    for (const ua of UA_LIST) {
+        try {
+            const res = await fetch(url, { headers: browserHeaders(ua, referer) });
+            if (res.ok) {
+                html = await res.text();
+                if (!isChallenge(html)) return html;
+                break; // challenge page: other UAs won't help
+            }
+            blockedStatus = res.status;
+            log(`fetch ${url} -> HTTP ${res.status} (UA ${ua.slice(0, 40)}...)`);
+            if (res.status !== 403 && res.status !== 503) break;
+        } catch (e) {
+            log(`fetch ${url} threw:`, String(e));
+            break;
+        }
+    }
+
+    if (chromeMissing) {
+        lastFetchBlocked = true;
+        return html;
+    }
+
+    log(`Challenge/blocked page for ${url}, falling back to ChromeDP`);
     let browser: any;
     try {
         browser = await ChromeDP.newBrowser({ timeout: 60000 });
@@ -180,10 +225,16 @@ async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<st
         await browser.sleep(waitMs / 2);
         html = await browser.evaluate("document.documentElement.outerHTML");
     } catch (e) {
-        log("ChromeDP failed:", String(e));
+        const msg = String(e);
+        log("ChromeDP failed:", msg);
+        if (/executable file not found|failed to start browser/i.test(msg)) {
+            chromeMissing = true;
+            log(`>>> The site blocks plain requests (HTTP ${blockedStatus || "?"}) and Chrome is not installed on the Seanime host. Install chromium (see instructions) or fix the server's access to hentaila.io.`);
+        }
     } finally {
         if (browser) await browser.close();
     }
+    if (!html || isChallenge(html)) lastFetchBlocked = true;
     return html || "";
 }
 
@@ -239,6 +290,10 @@ class Provider {
             for (const url of [`${BASE_URL}/search/?s=${enc}`, `${BASE_URL}/?s=${enc}`, `${BASE_URL}/search/?q=${enc}`]) {
                 log("search:", url);
                 const html = await getHtml(url, undefined, 8000);
+                if (!html && lastFetchBlocked) {
+                    log("search aborted: site is blocking requests (no point retrying other URLs)");
+                    return [];
+                }
                 if (!html) continue;
                 const results = await this.parseSeriesLinks(html);
                 if (results.length) {
@@ -253,8 +308,14 @@ class Provider {
         const html = await getHtml(`${BASE_URL}/directorio-hentai/`);
         if (html) {
             const all = await this.parseSeriesLinks(html);
+            // "Dropout" must match "Drop Out": compare with spaces/punctuation removed
+            const norm = (x: string) => x.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+            const nq = norm(opts.query);
             const words = opts.query.toLowerCase().split(/\s+/).filter(w => w.length > 2);
-            const filtered = all.filter(r => words.some(w => r.title.toLowerCase().includes(w)));
+            const filtered = all.filter(r => {
+                const nt = norm(r.title);
+                return (nq && (nt.includes(nq) || nq.includes(nt))) || words.some(w => r.title.toLowerCase().includes(w));
+            });
             log(`directory fallback: ${filtered.length} matches`);
             return filtered;
         }
