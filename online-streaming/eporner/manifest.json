@@ -1,7 +1,7 @@
 {
   "id": "eporner-online-streaming",
   "name": "EN | Eporner (18+)",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "manifestURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/eporner/manifest.json",
   "language": "typescript",
   "type": "onlinestream-provider",

@@ -17,10 +17,7 @@ const FLARESOLVERR_URL = "";
 
 // ---------- State ----------
 let chromeMissing = false;
-let blockedUntil = 0;
-const BLOCK_COOLDOWN_MS = 2 * 60 * 1000; // restarting Seanime / reloading the extension resets it
 let lastFetchBlocked = false;
-let blockReason = ""; // why the last block happened, repeated in every cooldown message
 const searchCache = new Map<string, { until: number; results: SearchResult[] }>();
 
 // ---------- Utilities ----------
@@ -62,12 +59,6 @@ function blockedBody(text: string, json: boolean): boolean {
 async function getText(url: string, opts: { referer?: string; json?: boolean; waitMs?: number } = {}): Promise<string> {
     const json = !!opts.json;
     lastFetchBlocked = false;
-    if (Date.now() < blockedUntil) {
-        lastFetchBlocked = true;
-        log(`cooling down (${Math.ceil((blockedUntil - Date.now()) / 1000)}s left), not requesting ${url} | last block: ${blockReason}`);
-        return "";
-    }
-
     let text = "";
     let status = 0;
     let challengeSeen = false;
@@ -137,10 +128,7 @@ async function getText(url: string, opts: { referer?: string; json?: boolean; wa
     }
 
     lastFetchBlocked = true;
-    const realBlock = [403, 429, 503].includes(status) || challengeSeen || chromeMissing;
-    blockReason = `HTTP ${status || "?"}${challengeSeen ? " + challenge/unexpected body" : ""}${chromeMissing ? ", Chrome not installed" : ""} on ${url}`;
-    log(`FAILED: ${blockReason}${realBlock ? "" : " (not a block: no cooldown)"}`);
-    if (realBlock) blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+    log(`FAILED: HTTP ${status || "?"}${challengeSeen ? " + challenge/unexpected body" : ""}${chromeMissing ? ", Chrome not installed" : ""} on ${url}`);
     return "";
 }
 
