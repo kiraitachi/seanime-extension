@@ -169,6 +169,80 @@ function findMediaUrls(raw: string): string[] {
     return Array.from(found);
 }
 
+// ---------- Subtitles ----------
+const SUB_EXT = /\.(?:vtt|srt|ass|ssa|ttml)(?:\?|#|$)/i;
+const GENERIC_KEYS = /^(?:src|file|url|path|link|default|subtitle|subtitles|tracks?|captions?)$/i;
+
+type RawSub = { url: string; lang: string; def: boolean };
+
+// Walks any JSON structure and collects subtitle files, whatever the field names are.
+function collectSubtitles(node: any, out: RawSub[], keyHint = "", depth = 0) {
+    if (node === null || node === undefined || depth > 7) return;
+    if (typeof node === "string") {
+        if (SUB_EXT.test(node) && /^(?:https?:)?\/\//i.test(node)) {
+            out.push({ url: node, lang: GENERIC_KEYS.test(keyHint) ? "" : keyHint, def: false });
+        }
+        return;
+    }
+    if (Array.isArray(node)) {
+        node.forEach(n => collectSubtitles(n, out, keyHint, depth + 1));
+        return;
+    }
+    if (typeof node === "object") {
+        const direct = node.file || node.src || node.url || node.path || node.link;
+        if (typeof direct === "string" && SUB_EXT.test(direct)) {
+            out.push({
+                url: direct,
+                lang: String(node.label || node.language || node.lang || node.srclang || node.name || node.title || (GENERIC_KEYS.test(keyHint) ? "" : keyHint) || ""),
+                def: !!(node.default || node.isDefault || node.is_default),
+            });
+            return;
+        }
+        for (const k of Object.keys(node)) collectSubtitles(node[k], out, k, depth + 1);
+    }
+}
+
+// <track kind="subtitles" src="..." srclang="en" label="English" default>
+function subtitlesFromHtml(html: string, out: RawSub[]) {
+    for (const m of html.matchAll(/<track\b[^>]*>/gi)) {
+        const tag = m[0];
+        const src = (tag.match(/\bsrc=["']([^"']+)["']/i) || [])[1];
+        if (!src) continue;
+        const kind = (tag.match(/\bkind=["']([^"']+)["']/i) || [])[1] || "subtitles";
+        if (!/subtitles|captions/i.test(kind)) continue;
+        out.push({
+            url: src,
+            lang: (tag.match(/\blabel=["']([^"']+)["']/i) || tag.match(/\bsrclang=["']([^"']+)["']/i) || [])[1] || "",
+            def: /\bdefault\b/i.test(tag),
+        });
+    }
+    const text = html.replace(/\\\//g, "/");
+    for (const m of text.matchAll(/https?:\/\/[^\s"'<>\\)]+?\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'<>\\)]*)?/gi)) {
+        out.push({ url: m[0], lang: "", def: false });
+    }
+}
+
+function toVideoSubtitles(raw: RawSub[], pageUrl: string): VideoSubtitle[] {
+    const seen = new Set<string>();
+    const subs: VideoSubtitle[] = [];
+    for (const r of raw) {
+        let url = r.url.replace(/\\\//g, "/").trim();
+        if (url.startsWith("//")) url = "https:" + url;
+        else if (url.startsWith("/")) url = BASE_URL + url;
+        else if (!/^https?:/i.test(url)) url = pageUrl.replace(/\/[^\/]*$/, "/") + url;
+        if (seen.has(url)) continue;
+        seen.add(url);
+        const language = r.lang || `Subtitles ${subs.length + 1}`;
+        subs.push({ id: `sub${subs.length}`, url, language, isDefault: r.def } as VideoSubtitle);
+    }
+    // make sure one track is on by default: the flagged one, else English, else the first
+    if (subs.length && !subs.some(x => x.isDefault)) {
+        const en = subs.find(x => /^(en|eng|english)/i.test(x.language));
+        (en || subs[0]).isDefault = true;
+    }
+    return subs;
+}
+
 // ---------- Provider ----------
 class Provider {
     getSettings(): Settings {
@@ -237,9 +311,12 @@ class Provider {
         const pageUrl = episode.url || `${BASE_URL}/embed/${episode.id}/`;
         log("sources for:", pageUrl);
         const videoSources: VideoSource[] = [];
+        let playerData: any = null;
+        let pageHtml = "";
 
         try {
             const html = await getText(pageUrl, { referer: BASE_URL + "/", waitMs: 6000 });
+            pageHtml = html;
             const hashHex = (html.match(/hash\s*[:=]\s*["']([\da-f]{32})["']/i) || [])[1];
             log(hashHex ? "player hash found" : "no player hash in page; head: " + html.slice(0, 200).replace(/\s+/g, " "));
 
@@ -247,6 +324,7 @@ class Provider {
                 const xhrUrl = `${BASE_URL}/xhr/video/${episode.id}?hash=${calcHash(hashHex)}&device=generic&domain=www.eporner.com&fallback=false&embed=false&supportedFormats=dash,mp4&_=${Date.now()}`;
                 log("player endpoint:", xhrUrl);
                 const data = await getJson(xhrUrl, pageUrl);
+                playerData = data;
                 const sources = data?.sources;
                 if (sources && typeof sources === "object") {
                     for (const kind of Object.keys(sources)) {
@@ -284,6 +362,29 @@ class Provider {
         // highest quality first
         const height = (q: string) => parseInt((q.match(/(\d{3,4})/) || [])[1] || "0", 10);
         videoSources.sort((a, b) => height(b.quality) - height(a.quality));
+
+        // subtitles: player JSON first, then <track> tags / .vtt|.srt|.ass links in the page
+        const rawSubs: RawSub[] = [];
+        if (playerData) {
+            const copy = Object.assign({}, playerData);
+            delete copy.sources; // video sources aren't subtitles
+            collectSubtitles(copy, rawSubs);
+        }
+        if (pageHtml) subtitlesFromHtml(pageHtml, rawSubs);
+        const subtitles = toVideoSubtitles(rawSubs, pageUrl);
+        if (subtitles.length) {
+            log(`subtitles: ${subtitles.length}`, JSON.stringify(subtitles.map(x => `${x.language}${x.isDefault ? "*" : ""} ${x.url}`)));
+            videoSources.forEach(v => (v.subtitles = subtitles.slice()));
+        } else {
+            // help locate where the subtitles live if the site ships them some other way
+            const keys = playerData && typeof playerData === "object" ? Object.keys(playerData) : [];
+            const blob = playerData ? JSON.stringify(playerData) : "";
+            const hit = blob.search(/subtit|caption|track|\bvtt\b|\bsrt\b|lang/i);
+            log("subtitles: none found | player json keys:", JSON.stringify(keys),
+                hit >= 0 ? "| around match: " + blob.slice(Math.max(0, hit - 80), hit + 220) : "| no subtitle-like text in player json");
+            const m3u8 = videoSources.find(v => v.type === "m3u8");
+            if (m3u8) log("HLS source present; subtitles may be embedded in the playlist:", m3u8.url);
+        }
 
         log(`returning ${videoSources.length} sources`, JSON.stringify(videoSources.map(v => `${v.quality} ${v.url}`)));
         return {
