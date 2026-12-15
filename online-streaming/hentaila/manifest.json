@@ -1,7 +1,7 @@
 {
   "id": "hentaila-online-streaming",
   "name": "ES | Hentaila (18+)",
-  "version": "1.0.10",
+  "version": "1.0.13",
   "manifestURI": "https://raw.githubusercontent.com/kiraitachi/seanime-extension/refs/heads/main/online-streaming/hentaila/manifest.json",
   "language": "typescript",
   "type": "onlinestream-provider",

@@ -84,6 +84,30 @@ function guessSpaced(title: string): string {
     return t;
 }
 
+// Sorensen-Dice similarity on character bigrams of two normalized strings (0..1).
+// Tolerates differing spacing/hyphens and a missing or extra word ("Seika Jogakuin Kounin..." vs "...Koutoubu Kounin...").
+function dice(a: string, b: string): number {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const grams = (x: string) => {
+        const m = new Map<string, number>();
+        for (let i = 0; i < x.length - 1; i++) {
+            const g = x.slice(i, i + 2);
+            m.set(g, (m.get(g) || 0) + 1);
+        }
+        return m;
+    };
+    const A = grams(a);
+    const B = grams(b);
+    let inter = 0;
+    A.forEach((v, k) => {
+        const w = B.get(k);
+        if (w) inter += Math.min(v, w);
+    });
+    return (2 * inter) / ((a.length - 1) + (b.length - 1));
+}
+
 function slugToTitle(slug: string): string {
     return slug.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -199,15 +223,25 @@ let chromeMissing = false;
 // Search cache: successes 30 min, empty results 2 min (Seanime calls search repeatedly).
 const searchCache = new Map<string, { until: number; results: SearchResult[] }>();
 
-function browserHeaders(ua: string, referer?: string): Record<string, string> {
+function browserHeaders(ua: string, referer?: string, url?: string): Record<string, string> {
+    // a browser sends only the ORIGIN as Referer on cross-origin requests (default referrer policy)
+    let crossOrigin = false;
+    if (referer && url) {
+        try {
+            if (new URL(referer).origin !== new URL(url).origin) {
+                crossOrigin = true;
+                referer = new URL(referer).origin + "/";
+            }
+        } catch (e) { }
+    }
     const h: Record<string, string> = {
         "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Dest": crossOrigin ? "iframe" : "document",
         "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": referer ? "cross-site" : "none",
+        "Sec-Fetch-Site": crossOrigin ? "cross-site" : (referer ? "same-origin" : "none"),
         "Sec-Fetch-User": "?1",
     };
     if (/Chrome\//.test(ua)) {
@@ -226,13 +260,18 @@ async function getHtml(url: string, referer?: string, waitMs = 6000): Promise<st
 
     // exactly one plain request: retrying with other user agents only multiplies hits on the site
     try {
-        const res = await fetch(url, { headers: browserHeaders(UA, referer) });
+        const res = await fetch(url, { headers: browserHeaders(UA, referer, url) });
         if (res.ok) {
             html = await res.text();
             if (!isChallenge(html)) return html;
         } else {
             blockedStatus = res.status;
-            log(`fetch ${url} -> HTTP ${res.status}`);
+            let head = "";
+            try { head = (await res.text()).slice(0, 300).replace(/\s+/g, " "); } catch (e) { }
+            log(`fetch ${url} -> HTTP ${res.status}${head ? " | body: " + head : ""}`);
+            if (/opendns|umbrella|this site is blocked|blocked by your|content filter/i.test(head)) {
+                log(`>>> ${new URL(url).hostname} is blocked by a DNS/content filter (OpenDNS?). Allow that domain in the filter; the plugin cannot get around it.`);
+            }
         }
     } catch (e) {
         log(`fetch ${url} threw:`, String(e));
@@ -347,8 +386,7 @@ class Provider {
         const media: any = (opts as any).media || {};
         const spaces = (t: string) => (t.match(/\s/g) || []).length;
 
-        // Candidate titles. Variants that only differ by spacing/punctuation collapse into one,
-        // keeping the spaced spelling ("Drop Out" beats "Dropout"): the site titles its entries with spaces.
+        // Candidate titles. Variants that differ only by spacing/punctuation collapse into one (the spaced one wins).
         const raw: string[] = [opts.query, media.englishTitle, media.romajiTitle, ...(media.synonyms || [])]
             .filter((t: any) => typeof t === "string" && t.trim().length > 1)
             .map((t: string) => t.replace(/\s+/g, " ").trim());
@@ -359,7 +397,7 @@ class Provider {
             const cur = groups.get(k);
             if (!cur || spaces(t) > spaces(cur)) groups.set(k, t);
         }
-        const titles = Array.from(groups.values()).slice(0, 2);
+        const titles = Array.from(groups.values()).slice(0, 3);
         log("candidate titles:", JSON.stringify(titles));
         if (!titles.length) return [];
 
@@ -370,50 +408,63 @@ class Provider {
             return cached.results;
         }
         const remember = (results: SearchResult[]) => {
-            searchCache.set(cacheKey, { until: Date.now() + (results.length ? 30 * 60 * 1000 : 2 * 60 * 1000), results });
+            searchCache.set(cacheKey, { until: Date.now() + (results.length ? 30 : 2) * 60 * 1000, results });
             return results;
         };
 
-        let best = titles[0];
-        const guessed = guessSpaced(best);
-        if (guessed !== best) {
-            log(`guessed spacing: "${best}" -> "${guessed}"`);
-            best = guessed;
-        }
+        // The site does a SUBSTRING search on its titles, and its titles differ from Seanime's in spacing and
+        // sometimes in a word or two. So search with the FIRST 9 CHARACTERS of the title: specific enough not to
+        // drag in unrelated titles ("ane wa" also matches "Akane wa ..."), short enough to survive later
+        // differences. Results are then ranked by similarity instead of requiring an exact title.
+        const best = titles[0];
+        const words = best.replace(/[:;,!?()\[\]"“”]/g, " ").split(/\s+/).filter(Boolean);
+        const spacedStart = words.length === 1 ? guessSpaced(words[0]) : words.join(" "); // "Dropout" -> "Drop out"
+        const first9 = spacedStart.slice(0, 9).trim();
+        const firstTwo = words.length === 1 ? spacedStart : words.slice(0, 2).join(" ");
+        const first = normTitle(words[0] || best);
+        const prefix = first.length > 4 ? first.slice(0, 4) : first;
+
+        const attempts: { label: string; url: string }[] = [
+            { label: "first 9 chars", url: this.searchUrl(first9) },
+            { label: "first two words", url: this.searchUrl(firstTwo) },
+            { label: "prefix", url: `${BASE_URL}/search/?q=${encodeURIComponent(prefix)}&match=all&sort=title_az&page=1` },
+        ];
+
         const wanted = titles.map(normTitle).filter(w => w.length > 2);
-        const isMatch = (r: SearchResult) => {
-            const nt = normTitle(r.title);
-            const ns = normTitle(r.id);
-            return wanted.some(w => nt.includes(w) || (nt.length >= 4 && w.includes(nt)) || ns.includes(w));
+        const THRESHOLD = 0.55;
+        const score = (r: SearchResult): number => {
+            let top = 0;
+            for (const c of [normTitle(r.title), normTitle(r.id)]) {
+                for (const w of wanted) {
+                    let sc = dice(c, w);
+                    if (c.length >= 4 && (c.includes(w) || w.includes(c))) sc = Math.max(sc, 0.9);
+                    top = Math.max(top, sc);
+                }
+            }
+            return top;
         };
 
-        // "exact": the site's own format, /search/?q=drop%20out:%20episodio%201
-        // "prefix": first letters only, results matched locally with spacing ignored (handles "Dropout" vs "Drop Out")
-        const first = normTitle(best.split(/\s+/)[0]);
-        const prefix = first.length > 4 ? first.slice(0, 4) : first;
-        const plan: ("exact" | "prefix")[] = /\s/.test(best) ? ["exact", "prefix"] : ["prefix", "exact"];
+        const tried = new Set<string>();
+        for (const at of attempts) {
+            if (tried.has(at.url)) continue;
+            tried.add(at.url);
+            log(`search (${at.label}):`, at.url);
 
-        for (const step of plan) {
-            const url = step === "exact"
-                ? this.searchUrl(`${best}: episodio 1`)
-                : `${BASE_URL}/search/?q=${encodeURIComponent(prefix)}&match=all&sort=title_az&page=1`;
-            log(`search (${step}):`, url);
-
-            const html = await getHtml(url, undefined, 8000);
+            const html = await getHtml(at.url, undefined, 8000);
             if (!html) {
                 if (lastFetchBlocked) {
                     log("search aborted: site is blocking requests");
-                    return []; // not cached: the block may clear
+                    return [];
                 }
                 continue;
             }
 
             const results = await this.parseSeriesLinks(html);
-            const matched = results.filter(isMatch);
-            log(`${step}: ${results.length} series, ${matched.length} match: ${matched.map(r => r.title).join(", ")}`);
-            if (matched.length) return remember(matched);
-            // exact query form: the site's own relevance ranking is good enough when nothing matched locally
-            if (step === "exact" && results.length) return remember(results);
+            const scored = results.map(r => ({ r, sc: score(r) })).sort((x, y) => y.sc - x.sc);
+            log(`${at.label}: ${results.length} series | best: ${scored.slice(0, 3).map(x => `${x.r.id}=${x.sc.toFixed(2)}`).join(", ") || "none"}`);
+
+            const good = scored.filter(x => x.sc >= THRESHOLD).map(x => x.r);
+            if (good.length) return remember(good);
         }
 
         return remember([]);
@@ -508,7 +559,7 @@ class Provider {
                     const guess = `https://cdn.hentaiplayer.com/${gm[1]}-${gm[2]}.mp4`;
                     try {
                         const r = await fetch(guess, { method: "HEAD", headers: { "Referer": "https://hentaiplayer.com/", "Origin": "https://hentaiplayer.com", "User-Agent": UA } } as any);
-                        log(`cdn guess ${guess} -> HTTP ${r.status}`);
+                        log(`cdn guess ${guess} -> HTTP ${r.status}${r.ok ? "" : " (cdn.hentaiplayer.com must be reachable from the Seanime host: check DNS filtering for hentaiplayer.com AND cdn.hentaiplayer.com)"}`);
                         if (r.ok) addMedia([guess], "https://hentaiplayer.com/");
                     } catch (e) {
                         log("cdn guess failed:", String(e));
